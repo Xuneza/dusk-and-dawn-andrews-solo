@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#0a101a">
+<link rel="icon" href="data:,">
+<title>Dusk &amp; Dawn: Andrew’s Solo</title>
+<style>
+  *, *::before, *::after {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #0a101a;
+  }
+  #stage {
+    display: block;
+    image-rendering: pixelated;   /* renderer.js sets the exact integer-scaled size */
+  }
+  #vignette {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(ellipse at 50% 46%, rgba(6, 5, 14, 0) 55%, rgba(6, 5, 14, 0.34) 100%);
+  }
+  #dim { position: fixed; inset: 0; pointer-events: none; background: #05040c; opacity: 0; transition: opacity 0.4s; }
+  html, body { touch-action: manipulation; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; cursor: pointer; }
+  #hint { position: fixed; left: 50%; bottom: 5%; transform: translateX(-50%); padding: 5px 11px; white-space: nowrap; font: 13px/1.3 system-ui, sans-serif; color: #f6eeda; background: rgba(10, 12, 22, 0.78); border-radius: 4px; pointer-events: none; opacity: 0; transition: opacity 0.5s; }
+  #hint.on { opacity: 1; }
+</style>
+</head>
+<body>
+<canvas id="stage" width="860" height="360"></canvas>
+<div id="vignette"></div>
+<div id="dim"></div>
+<div id="hint" role="status"></div>
+<audio id="bgm" loop preload="auto"></audio>
+<audio id="bgm2" loop preload="auto"></audio>
+
+<script>
+  var AUDIO_FILES = {
+    mud_reeds: 'audio/dusk_and_dawn_loop.ogg'
+  };
+
+  window.DD_CONFIG = {
+    theme: 'lantern',
+    finalHourFocus: false,
+    cycleSpeed: 'normal',
+    phaseOverride: 'auto',
+    soundtrackPreset: 'mud_reeds',
+    playSoundtrack: true,
+    soundtrackVolume: 0.55,
+    showCycleMarker: true,
+    showTitleCards: true,
+    quietMoments: true,
+    hostFps: 0,              /* the limit set in Wallpaper Engine itself; 0 = none */
+    audioReactive: true,
+    mouseParallax: true,
+    targetFps: 60,
+    paused: false,
+    audioLevel: 0,
+    audioBass: 0,
+    audioHigh: 0
+  };
+
+  /* Options in the address, e.g. ?sound=0&clock=0  (listed in README.md) */
+  (function () {
+    var q = new URLSearchParams(location.search), c = window.DD_CONFIG, off = function (k) { return q.get(k) === '0'; };
+    if (off('sound')) c.playSoundtrack = false;
+    if (off('clock')) c.showCycleMarker = false;
+    if (off('titles')) c.showTitleCards = false;
+    if (q.has('volume') && isFinite(+q.get('volume'))) c.soundtrackVolume = Math.max(0, Math.min(100, +q.get('volume'))) / 100;
+    if (['slow', 'normal', 'swift', 'haste'].indexOf(q.get('speed')) >= 0) c.cycleSpeed = q.get('speed');
+    if (+q.get('fps') >= 10) c.targetFps = Math.min(60, +q.get('fps'));
+    if (q.get('scene') === 'solo') c.phaseOverride = '11';
+    else if (/^([1-9]|1[0-2])$/.test(q.get('scene') || '')) c.phaseOverride = String(q.get('scene') - 1);
+    if (c.phaseOverride !== 'auto') window.DD_START = 6 + c.phaseOverride * 100 + (q.get('scene') === 'solo' ? 12 : 0);
+    if (+q.get('start') > 0) window.DD_START = +q.get('start') % 1206;
+  })();
+
+  /* Soundtrack player: two decks, so changing preset or entering Final Hour Focus
+     crossfades, and play / pause / volume changes glide instead of snapping. */
+  var decks = [document.getElementById('bgm'), document.getElementById('bgm2')];
+  var gains = [0, 0], live = 0, fadeTimer = null, lastTick = 0;
+  var FADE_SEC = 2.5;
+
+  function tryPlay(el) {
+    var p = el.play();
+    if (p && typeof p.catch === 'function') p.catch(function () {});
+  }
+  function wantedSrc() {
+    var c = window.DD_CONFIG;
+    return AUDIO_FILES[c.finalHourFocus ? 'final_hour_elegy' : c.soundtrackPreset] || AUDIO_FILES.mud_reeds;
+  }
+  var solo = new Audio('audio/solo.ogg'), bed = new Audio('audio/solo_ambience.ogg'), fadePos = 1, lead = 0, lastC = Date.now(), duck = 1; solo.preload = bed.preload = 'auto'; bed.loop = true; solo.volume = bed.volume = 0;
+  function conduct() {
+    var c = window.DD_CONFIG, now = Date.now(), dt = Math.min(0.5, (now - lastC) / 1000), p = c.soloAt === undefined ? -99 : c.soloAt, len = c.soloLen || 68; lastC = now;
+    if (c.paused || !c.playSoundtrack) { if (!solo.paused) solo.pause(); if (!bed.paused) bed.pause(); lead = 0; fadePos = duck = 1; return; }
+    var want = p > -7 && p < 0 ? -p / 7 : (p >= 0 && p < len - 7 ? 0 : (p >= len - 7 && p < len ? (p - len + 7) / 7 : 1)), old = duck, vol = Math.max(0, Math.min(1, c.soundtrackVolume));
+    fadePos += Math.max(-dt / 1.5, Math.min(dt / 1.5, want - fadePos)); duck = Math.pow(Math.sin(fadePos * Math.PI / 2), 2);
+    var on = p >= 0 && p < len; lead = Math.max(0, Math.min(1, lead + (on ? dt * 8 : -dt / 1.2)));
+    if (on) { if (Math.abs(solo.currentTime - p) > 0.35) solo.currentTime = p; if (solo.paused && !solo.ended) tryPlay(solo); } else if (lead === 0 && !solo.paused) solo.pause();
+    solo.volume = vol * lead; bed.volume = vol * (1 - duck); if (duck < 1 && bed.paused) tryPlay(bed); else if (duck === 1 && !bed.paused) bed.pause();
+    if (old !== duck && !fadeTimer) tickAudio();
+  }
+  setInterval(conduct, 40);
+  function tickAudio() {
+    var c = window.DD_CONFIG, now = Date.now(), dt = Math.min(0.25, (now - lastTick) / 1000), moving = false;
+    lastTick = now;
+    var on = c.playSoundtrack && !c.paused;
+    var vol = Math.max(0, Math.min(1, c.soundtrackVolume));
+    for (var i = 0; i < 2; i++) {
+      var goal = (on && i === live) ? 1 : 0, step = dt / (on ? FADE_SEC : 0.5);
+      if (gains[i] < goal) gains[i] = Math.min(goal, gains[i] + step);
+      else if (gains[i] > goal) gains[i] = Math.max(goal, gains[i] - step);
+      if (gains[i] !== goal) moving = true;
+      decks[i].volume = vol * Math.sin(gains[i] * Math.PI / 2) * duck;   /* equal-power */
+      if (goal === 0 && gains[i] === 0 && !decks[i].paused) decks[i].pause();
+    }
+    if (!moving && fadeTimer) { clearInterval(fadeTimer); fadeTimer = null; }
+  }
+  function syncAudioState() {
+    var c = window.DD_CONFIG, src = wantedSrc();
+    if (decks[live].getAttribute('src') !== src) {
+      if (decks[live].getAttribute('src')) live = 1 - live;
+      if (decks[live].getAttribute('src') !== src) { decks[live].setAttribute('src', src); decks[live].load(); gains[live] = 0; }
+    }
+    if (c.playSoundtrack && !c.paused && decks[live].paused) tryPlay(decks[live]);
+    lastTick = Date.now();
+    tickAudio();
+    if (!fadeTimer) fadeTimer = setInterval(tickAudio, 40);
+  }
+
+  window.wallpaperPropertyListener = {
+    applyUserProperties: function(props) {
+      if (!props) return;
+      if (props.theme)             window.DD_CONFIG.theme = props.theme.value;
+      if (props.final_hour_focus)  window.DD_CONFIG.finalHourFocus = !!props.final_hour_focus.value;
+      if (props.cycle_speed)       window.DD_CONFIG.cycleSpeed = props.cycle_speed.value;
+      if (props.phase_override)    window.DD_CONFIG.phaseOverride = props.phase_override.value;
+      if (props.soundtrack_preset) window.DD_CONFIG.soundtrackPreset = props.soundtrack_preset.value;
+      if (props.play_soundtrack)   window.DD_CONFIG.playSoundtrack = !!props.play_soundtrack.value;
+      if (props.soundtrack_volume) window.DD_CONFIG.soundtrackVolume = props.soundtrack_volume.value / 100.0;
+      if (props.show_cycle_marker) window.DD_CONFIG.showCycleMarker = !!props.show_cycle_marker.value;
+      if (props.show_title_cards)  window.DD_CONFIG.showTitleCards = !!props.show_title_cards.value;
+      if (props.quiet_moments)     window.DD_CONFIG.quietMoments = !!props.quiet_moments.value;
+      if (props.dim)               document.getElementById('dim').style.opacity = Math.max(0, Math.min(70, +props.dim.value || 0)) / 100;
+      if (props.audio_reactive)    window.DD_CONFIG.audioReactive = !!props.audio_reactive.value;
+      if (props.mouse_parallax)    window.DD_CONFIG.mouseParallax = !!props.mouse_parallax.value;
+      if (props.target_fps)        window.DD_CONFIG.targetFps = parseInt(props.target_fps.value, 10) || 60;
+      syncAudioState();
+    },
+    applyGeneralProperties: function(props) {
+      if (props && props.fps) window.DD_CONFIG.hostFps = +(props.fps.value === undefined ? props.fps : props.fps.value) || 0;
+    },
+    setPaused: function(isPaused) {
+      window.DD_CONFIG.paused = !!isPaused;
+      syncAudioState();
+    }
+  };
+
+  if (typeof window.wallpaperRegisterAudioListener === 'function') {
+    window.wallpaperRegisterAudioListener(function(audioArray) {
+      if (!audioArray || audioArray.length < 128) return;
+      var bass = 0, mid = 0, high = 0;
+      for (var i = 0; i < 8; i++)   bass += audioArray[i] + audioArray[64 + i];
+      for (var j = 8; j < 28; j++)  mid  += audioArray[j] + audioArray[64 + j];
+      for (var k = 28; k < 56; k++) high += audioArray[k] + audioArray[64 + k];
+      bass /= 16.0;
+      mid  /= 40.0;
+      high /= 56.0;
+      var lvl = Math.min(1.0, bass * 0.55 + mid * 0.35 + high * 0.25);
+      window.DD_CONFIG.audioBass  = window.DD_CONFIG.audioBass  * 0.72 + Math.min(1.0, bass * 1.1) * 0.28;
+      window.DD_CONFIG.audioHigh  = window.DD_CONFIG.audioHigh  * 0.78 + Math.min(1.0, high * 2.2) * 0.22;
+      window.DD_CONFIG.audioLevel = window.DD_CONFIG.audioLevel * 0.75 + lvl * 0.25;
+    });
+  }
+
+  /* Let Wallpaper Engine apply the saved settings first, so the right track starts straight away */
+  setTimeout(syncAudioState, 250);
+
+  /* Tap or click: starts the sound if the browser held it back, otherwise turns it off and on */
+  var hint = document.getElementById('hint'), hintTimer = 0;
+  function say(t) { hint.textContent = t; hint.className = 'on'; clearTimeout(hintTimer); hintTimer = setTimeout(function () { hint.className = ''; }, 3500); }
+  function toggleSound() {
+    var c = window.DD_CONFIG;
+    if (!(c.playSoundtrack && decks[live].paused)) c.playSoundtrack = !c.playSoundtrack;
+    /* some browsers unlock sounds one by one: touch the solo here, conduct() rests it again */
+    if (c.playSoundtrack) { tryPlay(solo); tryPlay(bed); }
+    syncAudioState();
+    say(c.playSoundtrack ? 'Sound on' : 'Sound off');
+  }
+  window.addEventListener('click', toggleSound);
+  window.addEventListener('keydown', function (e) { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); toggleSound(); } });
+  setTimeout(function () { if (window.DD_CONFIG.playSoundtrack && !document.hidden && decks[live].paused) say('Tap for sound'); }, 1500);
+
+  /* hidden page: the picture stops drawing, so the sound rests with it */
+  function rest() { window.wallpaperPropertyListener.setPaused(document.hidden); }
+  document.addEventListener('visibilitychange', rest); if (document.hidden) rest();
+</script>
+<script src="renderer.js"></script>
+</body>
+</html>
